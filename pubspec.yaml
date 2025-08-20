@@ -14,10 +14,9 @@ dependencies:
   shared_preferences: ^2.2.2
   table_calendar: ^3.0.9
   
-  # Голосовые заметки (совместимые с iOS и Android)
-  flutter_sound: ^9.2.13
-  permission_handler: ^11.0.1
-  path_provider: ^2.1.1
+  # Веб-совместимые аудио библиотеки
+  record: ^5.0.4
+  audioplayers: ^5.2.1
   
   # Локализация
   flutter_localizations:

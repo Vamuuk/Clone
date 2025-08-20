@@ -1,46 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:flutter_sound/flutter_sound.dart';
-import 'package:permission_handler/permission_handler.dart';
-import 'package:path_provider/path_provider.dart';
-import 'dart:convert';
-import 'dart:io';
 import 'dart:async';
-
-class VoiceNote {
-  final String id;
-  final String path;
-  final DateTime date;
-  final int durationMs;
-
-  VoiceNote({
-    required this.id,
-    required this.path,
-    required this.date,
-    required this.durationMs,
-  });
-
-  Map<String, dynamic> toJson() => {
-    'id': id,
-    'path': path,
-    'date': date.millisecondsSinceEpoch,
-    'durationMs': durationMs,
-  };
-
-  factory VoiceNote.fromJson(Map<String, dynamic> json) => VoiceNote(
-    id: json['id'],
-    path: json['path'],
-    date: DateTime.fromMillisecondsSinceEpoch(json['date']),
-    durationMs: json['durationMs'],
-  );
-
-  String get formattedDuration {
-    int seconds = (durationMs / 1000).round();
-    int mins = seconds ~/ 60;
-    int secs = seconds % 60;
-    return '${mins}:${secs.toString().padLeft(2, '0')}';
-  }
-}
+import 'models/voice_note.dart';
+import 'services/audio_service.dart';
 
 class TodayScreen extends StatefulWidget {
   @override
@@ -57,17 +20,15 @@ class _TodayScreenState extends State<TodayScreen> with TickerProviderStateMixin
   
   // Голосовые заметки
   List<VoiceNote> _voiceNotes = [];
-  bool _isRecording = false;
-  bool _isPlaying = false;
-  String _playingNoteId = '';
-  DateTime? _recordingStartTime;
-  
-  // Audio
-  FlutterSoundRecorder? _recorder;
-  FlutterSoundPlayer? _player;
+  final AudioService _audioService = AudioService();
   
   // Анимация
   late AnimationController _pulseController;
+  
+  // Подписки на стримы
+  StreamSubscription? _recordingSubscription;
+  StreamSubscription? _playingSubscription;
+  StreamSubscription? _playingIdSubscription;
 
   final List<String> _moodsList = ['😊', '😢', '😴', '🤔', '😡', '🥳', '😰', '😌', '🥰', '😎'];
   final List<String> _availableTags = [
@@ -80,7 +41,6 @@ class _TodayScreenState extends State<TodayScreen> with TickerProviderStateMixin
   void initState() {
     super.initState();
     _todayKey = DateTime.now().toString().split(' ')[0];
-    _initAudio();
     _loadNote();
     _controller.addListener(_updateWordCount);
     
@@ -88,35 +48,36 @@ class _TodayScreenState extends State<TodayScreen> with TickerProviderStateMixin
       duration: Duration(milliseconds: 1000),
       vsync: this,
     );
+    
+    // Подписываемся на изменения состояния аудио
+    _recordingSubscription = _audioService.recordingStream.listen((isRecording) {
+      if (mounted) {
+        setState(() {});
+        if (isRecording) {
+          _pulseController.repeat();
+        } else {
+          _pulseController.stop();
+        }
+      }
+    });
+    
+    _playingSubscription = _audioService.playingStream.listen((isPlaying) {
+      if (mounted) setState(() {});
+    });
+    
+    _playingIdSubscription = _audioService.playingIdStream.listen((playingId) {
+      if (mounted) setState(() {});
+    });
   }
 
   @override
   void dispose() {
     _pulseController.dispose();
     _controller.dispose();
-    _closeAudio();
+    _recordingSubscription?.cancel();
+    _playingSubscription?.cancel();
+    _playingIdSubscription?.cancel();
     super.dispose();
-  }
-
-  Future<void> _initAudio() async {
-    _recorder = FlutterSoundRecorder();
-    _player = FlutterSoundPlayer();
-    
-    try {
-      await _recorder!.openRecorder();
-      await _player!.openPlayer();
-    } catch (e) {
-      print('Ошибка инициализации аудио: $e');
-    }
-  }
-
-  Future<void> _closeAudio() async {
-    try {
-      await _recorder?.closeRecorder();
-      await _player?.closePlayer();
-    } catch (e) {
-      print('Ошибка закрытия аудио: $e');
-    }
   }
 
   void _updateWordCount() {
@@ -136,15 +97,8 @@ class _TodayScreenState extends State<TodayScreen> with TickerProviderStateMixin
     });
     
     // Загрузка голосовых заметок
-    String voiceNotesJson = prefs.getString('${_todayKey}_voice') ?? '[]';
-    try {
-      List<dynamic> voiceList = jsonDecode(voiceNotesJson);
-      setState(() {
-        _voiceNotes = voiceList.map((item) => VoiceNote.fromJson(item)).toList();
-      });
-    } catch (e) {
-      print('Ошибка загрузки голосовых заметок: $e');
-    }
+    _voiceNotes = await _audioService.loadVoiceNotes(_todayKey);
+    setState(() {});
   }
 
   _saveNote() async {
@@ -154,8 +108,7 @@ class _TodayScreenState extends State<TodayScreen> with TickerProviderStateMixin
     await prefs.setStringList('${_todayKey}_tags', _tags);
     
     // Сохранение голосовых заметок
-    String voiceNotesJson = jsonEncode(_voiceNotes.map((note) => note.toJson()).toList());
-    await prefs.setString('${_todayKey}_voice', voiceNotesJson);
+    await _audioService.saveVoiceNotes(_todayKey, _voiceNotes);
     
     setState(() => _isEditing = false);
     
@@ -176,141 +129,42 @@ class _TodayScreenState extends State<TodayScreen> with TickerProviderStateMixin
   }
 
   Future<void> _startRecording() async {
-    try {
-      // Запрос разрешений с учетом платформы
-      var status = await Permission.microphone.request();
-      if (status != PermissionStatus.granted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Нужно разрешение на микрофон')),
-        );
-        return;
-      }
-
-      // Получаем директорию для сохранения (кроссплатформенно)
-      Directory appDir = await getApplicationDocumentsDirectory();
-      if (!await appDir.exists()) {
-        await appDir.create(recursive: true);
-      }
-
-      // Имя файла с временной меткой
-      String fileName = '${DateTime.now().millisecondsSinceEpoch}';
-      
-      // Выбираем формат в зависимости от платформы
-      String extension;
-      Codec codec;
-      if (Platform.isIOS) {
-        extension = '.m4a';
-        codec = Codec.aacMP4; // Лучше для iOS
-      } else {
-        extension = '.aac';
-        codec = Codec.aacADTS; // Для Android
-      }
-      
-      String filePath = '${appDir.path}/$fileName$extension';
-
-      await _recorder!.startRecorder(
-        toFile: filePath,
-        codec: codec,
-      );
-
-      setState(() {
-        _isRecording = true;
-        _recordingStartTime = DateTime.now();
-      });
-      _pulseController.repeat();
-
-    } catch (e) {
-      print('Ошибка начала записи: $e');
-      String errorMessage = Platform.isIOS 
-          ? 'Ошибка записи на iOS: $e'
-          : 'Ошибка записи на Android: $e';
+    final success = await _audioService.startRecording();
+    if (!success) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(errorMessage)),
+        SnackBar(
+          content: Text(kIsWeb 
+              ? 'Разрешите доступ к микрофону в браузере'
+              : 'Нужно разрешение на микрофон'),
+        ),
       );
     }
   }
 
   Future<void> _stopRecording() async {
-    try {
-      String? path = await _recorder!.stopRecorder();
-      _pulseController.stop();
-
-      if (path != null && _recordingStartTime != null) {
-        int duration = DateTime.now().difference(_recordingStartTime!).inMilliseconds;
-        
-        if (duration < 1000) {
-          // Слишком короткая запись
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Запись слишком короткая')),
-          );
-        } else {
-          VoiceNote newNote = VoiceNote(
-            id: DateTime.now().millisecondsSinceEpoch.toString(),
-            path: path,
-            date: DateTime.now(),
-            durationMs: duration,
-          );
-
-          setState(() {
-            _voiceNotes.add(newNote);
-            _isEditing = true;
-          });
-
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Голосовая заметка записана (${newNote.formattedDuration})'),
-              backgroundColor: Color(0xFF4CAF50),
-            ),
-          );
-        }
-      }
-
+    final voiceNote = await _audioService.stopRecording();
+    if (voiceNote != null) {
       setState(() {
-        _isRecording = false;
-        _recordingStartTime = null;
+        _voiceNotes.add(voiceNote);
+        _isEditing = true;
       });
 
-    } catch (e) {
-      print('Ошибка остановки записи: $e');
-      setState(() {
-        _isRecording = false;
-        _recordingStartTime = null;
-      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Голосовая заметка записана (${voiceNote.formattedDuration})'),
+          backgroundColor: Color(0xFF4CAF50),
+        ),
+      );
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Ошибка записи или запись слишком короткая')),
+      );
     }
   }
 
   Future<void> _playVoiceNote(VoiceNote note) async {
-    try {
-      if (_isPlaying && _playingNoteId == note.id) {
-        await _player!.stopPlayer();
-        setState(() {
-          _isPlaying = false;
-          _playingNoteId = '';
-        });
-        return;
-      }
-
-      if (_isPlaying) {
-        await _player!.stopPlayer();
-      }
-
-      await _player!.startPlayer(
-        fromURI: note.path,
-        whenFinished: () {
-          setState(() {
-            _isPlaying = false;
-            _playingNoteId = '';
-          });
-        },
-      );
-
-      setState(() {
-        _isPlaying = true;
-        _playingNoteId = note.id;
-      });
-
-    } catch (e) {
-      print('Ошибка воспроизведения: $e');
+    final success = await _audioService.playVoiceNote(note);
+    if (!success) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Ошибка воспроизведения')),
       );
@@ -333,19 +187,12 @@ class _TodayScreenState extends State<TodayScreen> with TickerProviderStateMixin
             child: Text('Отмена', style: TextStyle(color: Colors.grey[400])),
           ),
           ElevatedButton(
-            onPressed: () {
+            onPressed: () async {
+              await _audioService.deleteVoiceNote(note, _todayKey);
               setState(() {
                 _voiceNotes.removeWhere((n) => n.id == note.id);
                 _isEditing = true;
               });
-              
-              // Удаляем файл
-              try {
-                File(note.path).deleteSync();
-              } catch (e) {
-                print('Ошибка удаления файла: $e');
-              }
-              
               Navigator.pop(context);
             },
             style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
@@ -376,7 +223,7 @@ class _TodayScreenState extends State<TodayScreen> with TickerProviderStateMixin
               _buildNoteField(),
               SizedBox(height: 16),
               _buildBottomSection(),
-              SizedBox(height: 80), // Отступ для навигации
+              SizedBox(height: 80),
             ],
           ),
         ),
@@ -526,7 +373,7 @@ class _TodayScreenState extends State<TodayScreen> with TickerProviderStateMixin
                 itemCount: _voiceNotes.length,
                 itemBuilder: (context, index) {
                   final note = _voiceNotes[index];
-                  final isPlaying = _playingNoteId == note.id && _isPlaying;
+                  final isPlaying = _audioService.currentPlayingId == note.id && _audioService.isPlaying;
                   
                   return Container(
                     width: 160,
@@ -595,22 +442,22 @@ class _TodayScreenState extends State<TodayScreen> with TickerProviderStateMixin
           
           // Кнопка записи
           GestureDetector(
-            onTap: _isRecording ? _stopRecording : _startRecording,
+            onTap: _audioService.isRecording ? _stopRecording : _startRecording,
             child: Container(
               padding: EdgeInsets.all(12),
               decoration: BoxDecoration(
-                color: _isRecording 
+                color: _audioService.isRecording 
                     ? Colors.red.withOpacity(0.2)
                     : Color(0xFF4CAF50).withOpacity(0.2),
                 borderRadius: BorderRadius.circular(8),
                 border: Border.all(
-                  color: _isRecording ? Colors.red : Color(0xFF4CAF50), 
+                  color: _audioService.isRecording ? Colors.red : Color(0xFF4CAF50), 
                   width: 2,
                 ),
               ),
               child: Row(
                 children: [
-                  if (_isRecording) ...[
+                  if (_audioService.isRecording) ...[
                     AnimatedBuilder(
                       animation: _pulseController,
                       builder: (context, child) {
@@ -630,11 +477,13 @@ class _TodayScreenState extends State<TodayScreen> with TickerProviderStateMixin
                   SizedBox(width: 12),
                   Expanded(
                     child: Text(
-                      _isRecording 
+                      _audioService.isRecording 
                           ? 'Запись... Нажмите для остановки'
-                          : 'Нажмите для записи',
+                          : kIsWeb 
+                              ? 'Нажмите для записи (разрешите микрофон)'
+                              : 'Нажмите для записи',
                       style: TextStyle(
-                        color: _isRecording ? Colors.red : Color(0xFF4CAF50),
+                        color: _audioService.isRecording ? Colors.red : Color(0xFF4CAF50),
                         fontWeight: FontWeight.w500,
                         fontSize: 12,
                       ),
@@ -683,7 +532,7 @@ class _TodayScreenState extends State<TodayScreen> with TickerProviderStateMixin
 
   Widget _buildNoteField() {
     return Container(
-      height: 200, // Фиксированная высота
+      height: 200,
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: _isEditing ? Color(0xFF4CAF50) : Color(0xFF6A1B9A)),
